@@ -273,19 +273,19 @@ Processing SetCode Transaction Authority Entries
 
 - The `#loadAuthorities` function processes authorization entries in EIP-7702 SetCode transactions, charging 25000 gas per tuple regardless of validity on pre-Amsterdam schedules.
 - Skips processing if transaction is not SetCode type; processes each authorization tuple by recovering the signer and attempting delegation.
-- The Amsterdam (`Ghasstategas`) charge model threads two sets through the tuple loop, mirroring EELS `set_delegation`: authorities that must never be charged `Gauthbase` again (delegated before the transaction, or already charged), and authorities touched by an earlier tuple.
+- The Amsterdam (`Ghasstategas`) charge model threads three sets through the tuple loop, mirroring EELS `set_delegation`: authorities that must never be charged `Gauthbase` again (delegated before the transaction, or already charged), authorities touched by an earlier tuple, and accounts whose write the transaction has already paid for (EIP-2780: the sender, the recipient of a value-bearing transaction, and every authority already charged `Gaccountwrite`).
 - The `#addAuthority` function implements EIP-7702 verification and delegation:
  - Validates that the chain ID matches current chain (or is 0) and nonce is within bounds
  - Checks if authority account code is empty or already delegated
  - Verifies that the authority nonce equals authorization nonce
  - Sets delegation code (0xEF0100 + address) and increments nonce on success
  - Pre-Amsterdam: provides refund (25000 - 12500 = 12500 gas) only for accounts that existed before processing; a new account will be created for Authorities that are not in the `<accounts>` state, without increasing the refund amount
- - Amsterdam: charges `Gnewaccount` state gas plus `Gaccountwrite` regular gas for authorities with no account leaf, and `Gauthbase` state gas at most once per authority for a net-new delegation indicator
+ - Amsterdam: charges `Gnewaccount` state gas for authorities with no account leaf, `Gaccountwrite` regular gas on the transaction's first write to the authority whether or not its account exists (EIP-2780), and `Gauthbase` state gas at most once per authority for a net-new delegation indicator
 
 ```k
     syntax InternalOp ::= #loadAuthorities ( List ) [symbol(#loadAuthorities)]
-                        | #loadAuthorities ( List , Set , Set ) [symbol(#loadAuthoritiesAux)]
- // -----------------------------------------------------------------------------------------
+                        | #loadAuthorities ( List , Set , Set , Set ) [symbol(#loadAuthoritiesAux)]
+ // -----------------------------------------------------------------------------------------------
     rule <k> #loadAuthorities(_) => .K ... </k>
          <txPending> ListItem(TXID:Int) ... </txPending>
          <message>
@@ -295,39 +295,42 @@ Processing SetCode Transaction Authority Entries
          </message>
       requires notBool TXTYPE ==K SetCode
 
-    rule <k> #loadAuthorities(AUTHS) => #loadAuthorities(AUTHS, .Set, .Set) ... </k>
+    rule <k> #loadAuthorities(AUTHS) => #loadAuthorities(AUTHS, .Set, .Set, SetItem(ORIG) |Set #if VALUE >Int 0 #then SetItem(TO) #else .Set #fi) ... </k>
+         <origin> ORIG </origin>
          <txPending> ListItem(TXID:Int) ... </txPending>
          <message>
            <msgID> TXID </msgID>
            <txType> SetCode </txType>
+           <to> TO </to>
+           <value> VALUE </value>
            ...
          </message>
 
-    rule <k> #loadAuthorities( .List, _, _ ) => .K ... </k>
+    rule <k> #loadAuthorities( .List, _, _, _ ) => .K ... </k>
 
-    rule <k> #loadAuthorities (ListItem(ListItem(CID) ListItem(ADDR) ListItem(NONCE) ListItem(YPAR) ListItem(SIGR) ListItem(SIGS)) REST, NB, T)
-          => #setDelegation (#recoverAuthority(CID, ADDR, NONCE, YPAR, SIGR, SIGS), CID, NONCE, ADDR, REST, NB, T)
+    rule <k> #loadAuthorities (ListItem(ListItem(CID) ListItem(ADDR) ListItem(NONCE) ListItem(YPAR) ListItem(SIGR) ListItem(SIGS)) REST, NB, T, PAID)
+          => #setDelegation (#recoverAuthority(CID, ADDR, NONCE, YPAR, SIGR, SIGS), CID, NONCE, ADDR, REST, NB, T, PAID)
           ... </k>
          <schedule> SCHED </schedule>
          <callGas> GLIMIT => GLIMIT -Int 25000 </callGas>
       requires notBool Ghasstategas << SCHED >>
 
-    rule <k> #loadAuthorities (ListItem(ListItem(CID) ListItem(ADDR) ListItem(NONCE) ListItem(YPAR) ListItem(SIGR) ListItem(SIGS)) REST, NB, T)
-          => #setDelegation (#recoverAuthority(CID, ADDR, NONCE, YPAR, SIGR, SIGS), CID, NONCE, ADDR, REST, NB, T)
+    rule <k> #loadAuthorities (ListItem(ListItem(CID) ListItem(ADDR) ListItem(NONCE) ListItem(YPAR) ListItem(SIGR) ListItem(SIGS)) REST, NB, T, PAID)
+          => #setDelegation (#recoverAuthority(CID, ADDR, NONCE, YPAR, SIGR, SIGS), CID, NONCE, ADDR, REST, NB, T, PAID)
           ... </k>
          <schedule> SCHED </schedule>
       requires Ghasstategas << SCHED >>
 
-    syntax InternalOp ::= #setDelegation ( Account , Bytes , Bytes , Bytes , List , Set , Set ) [symbol(#setDelegation)]
- // --------------------------------------------------------------------------------------------------------------------
-    rule <k> #setDelegation(AUTHORITY, CID, NONCE, _ADDR, REST, NB, T) => #loadAuthorities(REST, NB, T) ... </k> <chainID> ENV_CID </chainID>
+    syntax InternalOp ::= #setDelegation ( Account , Bytes , Bytes , Bytes , List , Set , Set , Set ) [symbol(#setDelegation)]
+ // --------------------------------------------------------------------------------------------------------------------------
+    rule <k> #setDelegation(AUTHORITY, CID, NONCE, _ADDR, REST, NB, T, PAID) => #loadAuthorities(REST, NB, T, PAID) ... </k> <chainID> ENV_CID </chainID>
        requires AUTHORITY ==K .Account
          orBool (notBool #asWord(CID) in (SetItem(ENV_CID) SetItem(0)))
          orBool (#asWord(NONCE) >=Int maxUInt64)
 
-    rule <k> #setDelegation(AUTHORITY, CID, NONCE, ADDR, REST, NB, T)
+    rule <k> #setDelegation(AUTHORITY, CID, NONCE, ADDR, REST, NB, T, PAID)
           => #touchAccounts AUTHORITY ~> #accessAccounts AUTHORITY
-           ~> #addAuthority(AUTHORITY, CID, NONCE, ADDR, REST, NB, T)
+           ~> #addAuthority(AUTHORITY, CID, NONCE, ADDR, REST, NB, T, PAID)
           ...
          </k> [owise]
 
@@ -337,9 +340,9 @@ Processing SetCode Transaction Authority Entries
       requires notBool AUTHORITY in T andBool #isValidDelegation(ACCTCODE)
     rule #authNoBase(NB, _, _, _) => NB [owise]
 
-    syntax InternalOp ::= #addAuthority ( Account , Bytes , Bytes , Bytes , List , Set , Set ) [symbol(#addAuthority)]
- // ------------------------------------------------------------------------------------------------------------------
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, _ADDR, REST, NB, T) => #loadAuthorities(REST, NB, T) ... </k>
+    syntax InternalOp ::= #addAuthority ( Account , Bytes , Bytes , Bytes , List , Set , Set , Set ) [symbol(#addAuthority)]
+ // ------------------------------------------------------------------------------------------------------------------------
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, _ADDR, REST, NB, T, PAID) => #loadAuthorities(REST, NB, T, PAID) ... </k>
          <account>
            <acctID> AUTHORITY </acctID>
            <code> ACCTCODE </code>
@@ -349,7 +352,7 @@ Processing SetCode Transaction Authority Entries
       requires notBool (ACCTCODE ==K .Bytes orBool #isValidDelegation(ACCTCODE))
         orBool (notBool #asWord(NONCE) ==K ACCTNONCE)
 
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T) => #loadAuthorities(REST, NB, T) ... </k>
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T, PAID) => #loadAuthorities(REST, NB, T, PAID) ... </k>
          <schedule> SCHED </schedule>
          <refund> REFUND => REFUND +Int Gnewaccount < SCHED > -Int Gauthbase < SCHED > </refund>
          <account>
@@ -362,9 +365,10 @@ Processing SetCode Transaction Authority Entries
        andBool (ACCTCODE ==K .Bytes orBool #isValidDelegation(ACCTCODE))
        andBool #asWord(NONCE) ==K ACCTNONCE
 
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T)
-          => #if Ghasstategas << SCHED >> andBool #asWord(ADDR) =/=Int 0 andBool notBool AUTHORITY in #authNoBase(NB, T, AUTHORITY, ACCTCODE) #then Gauthbase < SCHED > #else 0 #fi ~> #chargeStateGasIntoCallGas
-          ~> #loadAuthorities(REST, #authNoBase(NB, T, AUTHORITY, ACCTCODE) |Set (#if #asWord(ADDR) =/=Int 0 #then SetItem(AUTHORITY) #else .Set #fi), T |Set SetItem(AUTHORITY))
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T, PAID)
+          => #if AUTHORITY in PAID #then 0 #else Gaccountwrite < SCHED > #fi ~> #deductCallGas
+          ~> #if Ghasstategas << SCHED >> andBool #asWord(ADDR) =/=Int 0 andBool notBool AUTHORITY in #authNoBase(NB, T, AUTHORITY, ACCTCODE) #then Gauthbase < SCHED > #else 0 #fi ~> #chargeStateGasIntoCallGas
+          ~> #loadAuthorities(REST, #authNoBase(NB, T, AUTHORITY, ACCTCODE) |Set (#if #asWord(ADDR) =/=Int 0 #then SetItem(AUTHORITY) #else .Set #fi), T |Set SetItem(AUTHORITY), PAID |Set SetItem(AUTHORITY))
           ...
          </k>
          <schedule> SCHED </schedule>
@@ -378,7 +382,7 @@ Processing SetCode Transaction Authority Entries
        andBool (ACCTCODE ==K .Bytes orBool #isValidDelegation(ACCTCODE))
        andBool #asWord(NONCE) ==K ACCTNONCE
 
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T) => #loadAuthorities(REST, NB, T) ... </k>
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T, PAID) => #loadAuthorities(REST, NB, T, PAID) ... </k>
          <schedule> SCHED </schedule>
          <accounts>
                ( .Bag
@@ -395,11 +399,11 @@ Processing SetCode Transaction Authority Entries
       requires #asWord(NONCE) ==Int 0 andBool notBool #accountExists(AUTHORITY)
        andBool notBool Ghasstategas << SCHED >>
 
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T)
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, ADDR, REST, NB, T, PAID)
           => Gnewaccount < SCHED > ~> #chargeStateGasIntoCallGas
-          ~> Gaccountwrite < SCHED > ~> #deductCallGas
+          ~> #if AUTHORITY in PAID #then 0 #else Gaccountwrite < SCHED > #fi ~> #deductCallGas
           ~> #if #asWord(ADDR) =/=Int 0 #then Gauthbase < SCHED > #else 0 #fi ~> #chargeStateGasIntoCallGas
-          ~> #loadAuthorities(REST, NB |Set (#if #asWord(ADDR) =/=Int 0 #then SetItem(AUTHORITY) #else .Set #fi), T |Set SetItem(AUTHORITY))
+          ~> #loadAuthorities(REST, NB |Set (#if #asWord(ADDR) =/=Int 0 #then SetItem(AUTHORITY) #else .Set #fi), T |Set SetItem(AUTHORITY), PAID |Set SetItem(AUTHORITY))
           ...
          </k>
          <schedule> SCHED </schedule>
@@ -418,7 +422,7 @@ Processing SetCode Transaction Authority Entries
       requires #asWord(NONCE) ==Int 0 andBool notBool #accountExists(AUTHORITY)
        andBool Ghasstategas << SCHED >>
 
-    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, _ADDR, REST, NB, T) => #loadAuthorities(REST, NB, T) ... </k>
+    rule <k> #addAuthority(AUTHORITY, _CID, NONCE, _ADDR, REST, NB, T, PAID) => #loadAuthorities(REST, NB, T, PAID) ... </k>
       requires notBool (#accountExists(AUTHORITY) orBool #asWord(NONCE) ==Int 0)
 ```
 
